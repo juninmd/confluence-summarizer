@@ -225,3 +225,32 @@ async def test_verify_detects_corruption(world):
     (space / "blog/post-3/index.md").unlink()
     assert any("Page 3: missing" in p for p in verify_space("DOC"))
     assert layout.load_manifest(space)["pages"]
+
+
+@pytest.mark.asyncio
+async def test_restored_page_is_reindexed_even_if_content_is_unchanged(world):
+    state, _, _, save, _, ingest = world
+    await runner.backup_space("DOC")
+    state["content"]["blogpost"] = []
+    await runner.backup_space("DOC")
+    save.reset_mock()
+    ingest.reset_mock()
+
+    state["content"]["blogpost"] = [copy.deepcopy(CONTENT["blogpost"][0])]
+    manifest = await runner.backup_space("DOC")
+    assert manifest["pages"]["3"]["deleted"] is False
+    save.assert_awaited_once()
+    ingest.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_moved_page_writes_markdown_at_new_path(world):
+    state, space, _, save, _, _ = world
+    await runner.backup_space("DOC")
+    save.reset_mock()
+
+    state["content"]["page"][1]["title"] = "Filho Novo"
+    manifest = await runner.backup_space("DOC", index=False)
+    assert manifest["pages"]["2"]["path"] == "raiz-1/filho-novo-2/index.md"
+    assert (space / "raiz-1/filho-novo-2/index.md").exists()
+    save.assert_awaited_once()

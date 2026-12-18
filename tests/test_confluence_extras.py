@@ -80,3 +80,36 @@ async def test_update_page(respx_mock):
 
     response = await confluence.update_page("123", "Title", "Body", 2)
     assert response == {"success": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured",
+    ["https://real.example/wiki", "https://real.example/wiki/"],
+)
+async def test_page_api_does_not_duplicate_wiki_suffix(
+    respx_mock, monkeypatch, configured
+):
+    """CONFLUENCE_URL from .env.example already ends in /wiki; paths add it too."""
+    monkeypatch.setattr(settings, "CONFLUENCE_URL", configured)
+    confluence._client = None
+    route = respx_mock.get(
+        "https://real.example/wiki/rest/api/content/123?expand=body.storage,space,version"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "123",
+                "title": "T",
+                "space": {"key": "S"},
+                "body": {"storage": {"value": "<p>x</p>"}},
+                "_links": {"webui": "/spaces/S/pages/123"},
+            },
+        )
+    )
+    try:
+        page = await confluence.get_page("123")
+    finally:
+        await confluence.close_client()
+    assert route.called
+    assert page.url == "https://real.example/wiki/spaces/S/pages/123"
