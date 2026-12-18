@@ -1,14 +1,15 @@
 """Confluence storage format -> Markdown, with macros, tables and images."""
 
 import re
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from bs4 import BeautifulSoup, Tag
+from bs4.element import Comment, NavigableString
 
 from src.backup.refs import ImageRef
 
 _CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
-_CDATA_TOKEN = "\x00cdata-%d\x00"
+_CDATA_MARKER = "\x00cdata-%d\x00"
 _CDATA_BACK = re.compile(r"\x00cdata-(\d+)\x00")
 
 _INLINE = {
@@ -29,6 +30,11 @@ def _ws(text: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", text.replace("\xa0", " "))
 
 
+def _attr(tag: Tag, name: str) -> str:
+    value = tag.get(name)
+    return value if isinstance(value, str) else ""
+
+
 class Converter:
     """Convert a page's storage HTML into Markdown.
 
@@ -42,10 +48,22 @@ class Converter:
         resolve_image: Optional[Callable[[ImageRef], Optional[str]]] = None,
         resolve_link: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
-        self.resolve_image = resolve_image or (lambda ref: None)
-        self.resolve_link = resolve_link or (lambda title: None)
+        self.resolve_image: Callable[[ImageRef], Optional[str]] = (
+            resolve_image or self._no_image
+        )
+        self.resolve_link: Callable[[str], Optional[str]] = (
+            resolve_link or self._no_link
+        )
         self.missing_images: List[str] = []
         self._cdata: List[str] = []
+
+    @staticmethod
+    def _no_image(ref: ImageRef) -> Optional[str]:
+        return None
+
+    @staticmethod
+    def _no_link(title: str) -> Optional[str]:
+        return None
 
     # ── public API ─────────────────────────────────────
     def convert(self, html: str) -> str:
@@ -54,7 +72,7 @@ class Converter:
 
         def protect(match: "re.Match[str]") -> str:
             self._cdata.append(match.group(1))
-            return _CDATA_TOKEN % (len(self._cdata) - 1)
+            return _CDATA_MARKER % (len(self._cdata) - 1)
 
         guarded = _CDATA_RE.sub(protect, html or "")
         if not guarded.strip():
@@ -167,9 +185,11 @@ class Converter:
         if name == "ac:link":
             return self._link(node)
         if name == "ac:emoticon":
-            return node.get("ac:emoji-fallback") or node.get("ac:emoji-shortname") or ""
+            return _attr(node, "ac:emoji-fallback") or _attr(
+                node, "ac:emoji-shortname"
+            )
         if name == "time":
-            return node.get("datetime") or self._inline_nodes(node.children)
+            return _attr(node, "datetime") or self._inline_nodes(node.children)
         if name in ("ac:inline-comment-marker", "sup", "sub", "span"):
             return self._inline_nodes(node.children)
         if name == "ac:structured-macro":
@@ -179,7 +199,7 @@ class Converter:
         return self._inline_nodes(node.children)
 
     def _anchor(self, tag: Tag) -> str:
-        href = (tag.get("href") or "").strip()
+        href = _attr(tag, "href").strip()
         inner = self._inline_nodes(tag.children).strip()
         if not href:
             return inner
@@ -194,18 +214,20 @@ class Converter:
         return f"<!-- missing image: {ref.value} -->"
 
     def _image(self, tag: Tag) -> str:
-        alt = tag.get("ac:alt") or ""
+        alt = _attr(tag, "ac:alt")
         attachment = tag.find("ri:attachment")
         url = tag.find("ri:url")
         if attachment is not None:
-            filename = attachment.get("ri:filename") or ""
+            filename = _attr(attachment, "ri:filename")
             owner = attachment.find("ri:page")
             ref = ImageRef(
-                "attachment", filename, owner.get("ri:content-title") if owner else ""
+                "attachment",
+                filename,
+                _attr(owner, "ri:content-title") if owner is not None else "",
             )
             return self._resolve(ref, alt)
         if url is not None:
-            ref = ImageRef("url", url.get("ri:value") or "")
+            ref = ImageRef("url", _attr(url, "ri:value"))
             return self._resolve(ref, alt)
         self.missing_images.append("image")
         return "<!-- missing image: image -->"
@@ -215,7 +237,7 @@ class Converter:
         text = self._inline_nodes(body.children).strip() if body else ""
         page = tag.find("ri:page")
         if page is not None:
-            title = page.get("ri:content-title") or ""
+            title = _attr(page, "ri:content-title")
             target = self.resolve_link(title)
             if target:
                 return f"[{text or title}]({target})"
@@ -224,10 +246,11 @@ class Converter:
             return text or "@user"
         attachment = tag.find("ri:attachment")
         if attachment is not None:
-            filename = attachment.get("ri:filename") or ""
+            filename = _attr(attachment, "ri:filename")
             return text or filename
-        if tag.find("ri:url") is not None:
-            target = (tag.find("ri:url").get("ri:value") or "").strip()
+        url = tag.find("ri:url")
+        if url is not None:
+            target = _attr(url, "ri:value").strip()
             return f"[{text or target}]({target})"
         return text
 
@@ -263,9 +286,11 @@ class Converter:
         rows = tag.find_all("tr")
         if not rows:
             return ""
-        if tag.find("table") is not None or tag.find(attrs={"colspan": True}) or tag.find(
-            attrs={"rowspan": True}
-        ):
+        has_spans = any(
+            cell.has_attr("colspan") or cell.has_attr("rowspan")
+            for cell in tag.find_all(["th", "td"])
+        )
+        if tag.find("table") is not None or has_spans:
             return str(tag)
         grid: List[List[Tag]] = []
         header: List[Tag] = []
@@ -310,22 +335,22 @@ class Converter:
         return f"{fence}{language}\n{body}\n{fence}"
 
     @staticmethod
-    def _params(tag: Tag) -> dict:
+    def _params(tag: Tag) -> Dict[str, str]:
         return {
-            param.get("ac:name") or "": (param.get_text() or "").strip()
+            _attr(param, "ac:name"): (param.get_text() or "").strip()
             for param in tag.find_all("ac:parameter", recursive=False)
         }
 
     def _macro(self, tag: Tag) -> str:
-        name = (tag.get("ac:name") or "").strip()
+        name = _attr(tag, "ac:name").strip()
         params = self._params(tag)
-        body = tag.find("ac:rich-text-body")
-        inner = self._blocks(body) if body is not None else ""
+        rich = tag.find("ac:rich-text-body")
+        inner = self._blocks(rich) if rich is not None else ""
         plain = tag.find("ac:plain-text-body")
 
         if name == "code":
-            body = self._restore(plain.get_text()) if plain is not None else ""
-            return self._code(body, params.get("language", ""))
+            code = self._restore(plain.get_text()) if plain is not None else ""
+            return self._code(code, params.get("language", ""))
         if name in ("info", "note", "warning", "tip", "panel"):
             if name == "panel":
                 return inner
@@ -347,7 +372,7 @@ class Converter:
             return ""
         if name == "include":
             page = tag.find("ri:page")
-            title = page.get("ri:content-title") if page is not None else ""
+            title = _attr(page, "ri:content-title") if page is not None else ""
             return f"[Included page: {title or '?'}]"
         if name == "excerpt":
             return f"<!-- macro: excerpt -->\n{inner}"
@@ -365,7 +390,7 @@ class Converter:
         node = tag.find("ac:adf-node")
         if node is None:
             return ""
-        kind = node.get("type") or ""
+        kind = _attr(node, "type")
         content = node.find("ac:adf-content")
         inner = self._blocks(content) if content is not None else ""
         if kind == "panel":

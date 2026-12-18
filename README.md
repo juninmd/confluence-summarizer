@@ -27,7 +27,7 @@ Three stages, each usable on its own:
 
 ```
 backup/<SPACE>/
-  _manifest.json                 # inventory, versions, hashes, errors, deleted pages
+  manifest.json                  # inventory, versions, hashes, errors, deleted pages
   _raw/<page_id>/                # body.storage.html, page.json, comments.json
   assets/<sha256>.<ext>          # every attachment + external image, deduplicated
   <parent-slug-id>/<slug-id>/index.md   # mirrors the page tree; YAML front matter
@@ -41,7 +41,10 @@ backup/<SPACE>/
 - Images are resolved per page (including images attached to *other* pages and external
   URLs), stored content-addressed and linked with relative paths. Any image that cannot be
   backed up is reported in the manifest and fails `verify`.
-- Incremental: unchanged versions are not re-downloaded or re-embedded; pages deleted in
+- Incremental and bounded: unchanged page Markdown is not rewritten or re-embedded, and
+  cached attachment versions are reused. External images have no version metadata and are
+  refetched on every run. Pages and attachment downloads run concurrently up to
+  `BACKUP_CONCURRENCY` (default 5), with per-page failure isolation. Pages deleted in
   Confluence stay on disk and are flagged `deleted`.
 
 ## API Endpoints
@@ -93,6 +96,11 @@ uv run python -m src.cli curate DOC --threshold 0.85
    required: the app refuses to start without them. Every endpoint expects the header
    `X-API-Key: <APP_API_KEY>`.
 
+   Optional tuning: `BACKUP_CONCURRENCY` (default 5), `INGESTION_CONCURRENCY` (10),
+   `REFINEMENT_CONCURRENCY` (5), `DUPLICATE_THRESHOLD` (0.85), `REDIS_URL` (enables the RAG
+   query cache), `ALLOWED_ORIGINS` (JSON list for CORS) and `DB_PATH` (SQLite job store,
+   default `jobs.db`).
+
 4. **Run the API**:
    ```bash
    uv run uvicorn src.main:app --reload
@@ -112,7 +120,12 @@ uv run pyright src
 
 Run linting:
 ```bash
-uv run flake8 src
+uv run flake8 src tests
+```
+
+Run the security scan:
+```bash
+uv run bandit -r src
 ```
 
 ## Agents

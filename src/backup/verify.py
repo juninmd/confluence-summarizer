@@ -2,7 +2,7 @@
 
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 from src.backup import layout
 
@@ -24,18 +24,20 @@ def verify_space(space_key: str) -> List[str]:
     problems: List[str] = []
 
     # Assets are content-addressed, so a rewrite/corruption is always visible.
-    for rel, expected in (manifest.get("assets") or {}).items():
+    assets = cast(Dict[str, str], manifest.get("assets") or {})
+    for rel, expected in assets.items():
         asset = space / rel
         if not asset.exists():
             problems.append(f"Page ?: missing attachment {rel}")
         elif _sha256(asset) != expected:
             problems.append(f"Page ?: checksum mismatch for {rel}")
 
-    for page_id in sorted(manifest["pages"]):
-        entry = manifest["pages"][page_id]
+    pages = cast(Dict[str, Dict[str, Any]], manifest.get("pages") or {})
+    for page_id in sorted(pages):
+        entry = pages[page_id]
         if entry.get("deleted"):
             continue
-        rel = entry.get("path") or ""
+        rel = str(entry.get("path") or "")
         page_file = space / rel
         if not rel or not page_file.exists():
             problems.append(f"Page {page_id}: missing {rel}")
@@ -45,17 +47,20 @@ def verify_space(space_key: str) -> List[str]:
         for target in layout.local_links(markdown):
             if not (base / target).exists():
                 problems.append(f"Page {page_id}: broken link {target}")
-        for attachment in entry.get("attachments") or []:
-            asset = space / (attachment.get("path") or "")
-            filename = attachment.get("filename") or asset.name
+        attachments = cast(List[Dict[str, Any]], entry.get("attachments") or [])
+        for attachment in attachments:
+            asset = space / str(attachment.get("path") or "")
+            filename = str(attachment.get("filename") or asset.name)
             if not asset.exists():
                 problems.append(f"Page {page_id}: missing attachment {filename}")
             elif _sha256(asset) != attachment.get("sha256"):
                 problems.append(f"Page {page_id}: checksum mismatch for {filename}")
-        for image in entry.get("missing_images") or []:
+        images = cast(List[str], entry.get("missing_images") or [])
+        for image in images:
             problems.append(f"Page {page_id}: image not backed up: {image}")
 
-    for page_id, error in (manifest.get("errors") or {}).items():
+    errors = cast(Dict[str, str], manifest.get("errors") or {})
+    for page_id, error in errors.items():
         problems.append(f"Page {page_id} failed: {error}")
     backed_up = int(manifest.get("backed_up_pages") or 0)
     expected_pages = int(manifest.get("expected_pages") or 0)

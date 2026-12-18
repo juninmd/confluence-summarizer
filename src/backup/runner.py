@@ -1,11 +1,11 @@
 """Incremental backup of a Confluence space: raw storage, Markdown, assets and index."""
 
+import asyncio
 import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.backup import layout
 from src.backup.converter import Converter
@@ -63,34 +63,40 @@ class _SpaceBackup:
         self.assets[rel] = sha
         return sha, rel
 
-    async def _attachments(
+    async def fetch_attachments(
         self, record: PageRecord, previous: Optional[Dict[str, Any]]
     ) -> List[AttachmentRecord]:
-        cached = {
-            a.get("filename"): a
-            for a in (previous or {}).get("attachments") or []
-            if a.get("path")
+        previous_items = cast(
+            List[Dict[str, Any]], (previous or {}).get("attachments") or []
+        )
+        cached: Dict[str, Dict[str, Any]] = {
+            str(a.get("filename")): a
+            for a in previous_items
+            if a.get("path") and a.get("filename")
         }
         records: List[AttachmentRecord] = []
         for item in await confluence_backup.list_attachments(record.id):
-            filename = item.get("title") or ""
-            version = int((item.get("version") or {}).get("number", 1) or 1)
-            media_type = (item.get("extensions") or {}).get("mediaType", "") or ""
+            filename = str(item.get("title") or "")
+            version_info = cast(Dict[str, Any], item.get("version") or {})
+            version = int(version_info.get("number", 1) or 1)
+            extensions = cast(Dict[str, Any], item.get("extensions") or {})
+            media_type = str(extensions.get("mediaType", "") or "")
             known = cached.get(filename)
-            if known and int(known.get("version", 0)) == version:
+            if known is not None and int(known.get("version", 0)) == version:
                 asset = AttachmentRecord(
                     filename=filename,
-                    sha256=known.get("sha256", ""),
-                    media_type=known.get("media_type", media_type),
+                    sha256=str(known.get("sha256", "")),
+                    media_type=str(known.get("media_type", media_type) or media_type),
                     size_bytes=int(known.get("size_bytes", 0)),
                     version=version,
-                    path=known.get("path", ""),
+                    path=str(known.get("path", "")),
                 )
                 if asset.path:
                     self.assets[asset.path] = asset.sha256
                 records.append(asset)
                 continue
-            link = (item.get("_links") or {}).get("download") or ""
+            links = cast(Dict[str, Any], item.get("_links") or {})
+            link = str(links.get("download") or "")
             if not link:
                 continue
             data = await confluence_backup.download(link)
@@ -110,7 +116,7 @@ class _SpaceBackup:
             self.attachments.setdefault(record.id, {})[attachment.filename] = attachment
         return records
 
-    def _resolvers(self, record: PageRecord):
+    def _resolvers(self, record: PageRecord, external: Dict[str, str]):
         path = self.paths[record.id]
 
         def resolve_image(ref: ImageRef) -> Optional[str]:
@@ -118,7 +124,7 @@ class _SpaceBackup:
                 owner = self.titles.get(ref.page, record.id) if ref.page else record.id
                 asset = self.attachments.get(owner, {}).get(ref.value)
                 return layout.relative_link(path, asset.path) if asset else None
-            rel = self._external.get(ref.value)
+            rel = external.get(ref.value)
             return layout.relative_link(path, rel) if rel else None
 
         def resolve_link(title: str) -> Optional[str]:
@@ -127,28 +133,35 @@ class _SpaceBackup:
 
         return resolve_image, resolve_link
 
-    async def _external_images(self, record: PageRecord) -> None:
-        """Fetch every external image (they carry no version, so always refreshed)."""
-        self._external: Dict[str, str] = {}
+    async def _external_images(self, record: PageRecord) -> Dict[str, str]:
+        """Fetch external images into a page-local map (safe across concurrent pages)."""
+        external: Dict[str, str] = {}
         for ref in find_image_refs(record.body_storage):
-            if ref.kind != "url" or ref.value in self._external:
+            if ref.kind != "url" or ref.value in external:
                 continue
             try:
                 data = await confluence_backup.download(ref.value)
             except Exception as exc:  # missing external image is reported, not fatal
                 logger.warning("External image %s not downloaded: %s", ref.value, exc)
                 continue
-            sha, rel = self._store(data, ref.value.split("?")[0])
-            self._external[ref.value] = rel
+            _, rel = self._store(data, ref.value.split("?")[0])
+            external[ref.value] = rel
+        return external
 
     # ── one page ───────────────────────────────────────
     async def backup_page(
-        self, record: PageRecord, raw: Dict[str, Any], previous: Optional[Dict[str, Any]], index: bool
+        self,
+        record: PageRecord,
+        raw: Dict[str, Any],
+        previous: Optional[Dict[str, Any]],
+        index: bool,
+        attachments: Optional[List[AttachmentRecord]] = None,
     ) -> Dict[str, Any]:
-        attachments = await self._attachments(record, previous)
-        await self._external_images(record)
+        if attachments is None:
+            attachments = await self.fetch_attachments(record, previous)
+        external = await self._external_images(record)
 
-        resolve_image, resolve_link = self._resolvers(record)
+        resolve_image, resolve_link = self._resolvers(record, external)
         converter = Converter(resolve_image=resolve_image, resolve_link=resolve_link)
         body = converter.convert(record.body_storage)
         path = self.paths[record.id]
@@ -208,15 +221,46 @@ async def backup_space(space_key: str, index: bool = True) -> Dict[str, Any]:
     found = await backup.collect()
     current = {record.id for record, _ in found}
     backed_up = 0
-    for record, raw in found:
+    semaphore = asyncio.Semaphore(max(1, int(settings.BACKUP_CONCURRENCY)))
+
+    # Prefetch attachments before converting pages: cross-page image references
+    # must resolve regardless of page order, and downloads can run concurrently.
+    prefetched: Dict[str, List[AttachmentRecord]] = {}
+    attachment_errors: Dict[str, str] = {}
+
+    async def load_attachments(record: PageRecord) -> None:
+        async with semaphore:
+            try:
+                prefetched[record.id] = await backup.fetch_attachments(
+                    record, pages.get(record.id)
+                )
+            except Exception as exc:
+                logger.warning("Attachments of page %s failed: %s", record.id, exc)
+                attachment_errors[record.id] = str(exc)
+
+    await asyncio.gather(*(load_attachments(record) for record, _ in found))
+
+    async def process_page(record: PageRecord, raw: Dict[str, Any]) -> None:
+        nonlocal backed_up
+        if record.id in attachment_errors:
+            return
         try:
-            pages[record.id] = await backup.backup_page(
-                record, raw, pages.get(record.id), index
-            )
+            async with semaphore:
+                entry = await backup.backup_page(
+                    record,
+                    raw,
+                    pages.get(record.id),
+                    index,
+                    attachments=prefetched.get(record.id, []),
+                )
+            pages[record.id] = entry
             backed_up += 1
         except Exception as exc:  # a single page must not lose the whole run
             logger.warning("Backup of page %s failed: %s", record.id, exc)
             errors[record.id] = str(exc)
+
+    await asyncio.gather(*(process_page(record, raw) for record, raw in found))
+    errors.update(attachment_errors)
 
     deleted = [
         page_id

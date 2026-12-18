@@ -1,12 +1,22 @@
 """Records describing a backed-up Confluence page and its attachments."""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
+
+
+def _dict(value: Any) -> Dict[str, Any]:
+    return cast(Dict[str, Any], value) if isinstance(value, dict) else {}
 
 
 def _labels(item: Dict[str, Any]) -> List[str]:
-    results = (item.get("metadata") or {}).get("labels", {}).get("results") or []
-    return [label.get("name", "") for label in results if label.get("name")]
+    metadata = _dict(item.get("metadata"))
+    labels = _dict(metadata.get("labels"))
+    results = cast(List[Dict[str, Any]], labels.get("results") or [])
+    return [
+        str(label.get("name"))
+        for label in results
+        if label.get("name")
+    ]
 
 
 @dataclass
@@ -33,8 +43,8 @@ class PageRecord:
     body_storage: str = ""
     url: str = ""
     parent_id: Optional[str] = None
-    ancestors: List[Dict[str, str]] = field(default_factory=list)
-    labels: List[str] = field(default_factory=list)
+    ancestors: List[Dict[str, str]] = field(default_factory=list[Dict[str, str]])
+    labels: List[str] = field(default_factory=list[str])
     author: str = ""
     updated_at: str = ""
 
@@ -43,27 +53,29 @@ class PageRecord:
         cls, item: Dict[str, Any], space_key: str, base_url: str = ""
     ) -> "PageRecord":
         """Build a record from a ``rest/api/content`` item (missing fields tolerated)."""
-        ancestors = [
-            {"id": str(a.get("id", "")), "title": a.get("title", "")}
-            for a in item.get("ancestors") or []
+        raw_ancestors = cast(List[Dict[str, Any]], item.get("ancestors") or [])
+        ancestors: List[Dict[str, str]] = [
+            {"id": str(a.get("id", "")), "title": str(a.get("title", ""))}
+            for a in raw_ancestors
         ]
-        version = item.get("version") or {}
-        webui = (item.get("_links") or {}).get("webui") or ""
+        version = _dict(item.get("version"))
+        links = _dict(item.get("_links"))
+        webui = str(links.get("webui") or "")
+        body = _dict(item.get("body"))
+        storage = _dict(body.get("storage"))
+        history = _dict(item.get("history"))
+        created_by = _dict(history.get("createdBy"))
         return cls(
             id=str(item.get("id", "")),
-            title=item.get("title", ""),
+            title=str(item.get("title", "") or ""),
             space_key=space_key,
             version=int(version.get("number", 1) or 1),
-            content_type=item.get("type") or "page",
-            body_storage=((item.get("body") or {}).get("storage") or {}).get("value")
-            or "",
+            content_type=str(item.get("type") or "page"),
+            body_storage=str(storage.get("value") or ""),
             url=f"{base_url.rstrip('/')}{webui}" if webui else "",
             parent_id=str(ancestors[-1]["id"]) if ancestors else None,
             ancestors=ancestors,
             labels=_labels(item),
-            author=((item.get("history") or {}).get("createdBy") or {}).get(
-                "displayName", ""
-            )
-            or "",
-            updated_at=version.get("when", "") or "",
+            author=str(created_by.get("displayName", "") or ""),
+            updated_at=str(version.get("when", "") or ""),
         )
