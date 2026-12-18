@@ -29,7 +29,8 @@ _IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
 def cluster_id(space_key: str, page_ids: List[str]) -> str:
     """Stable id per set of sources, so re-runs update the same curated document."""
     return hashlib.sha1(
-        f"{space_key}|{','.join(sorted(page_ids))}".encode()
+        f"{space_key}|{','.join(sorted(page_ids))}".encode(),
+        usedforsecurity=False,
     ).hexdigest()[:16]
 
 

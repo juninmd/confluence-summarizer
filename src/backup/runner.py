@@ -4,8 +4,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.backup import layout
 from src.backup.converter import Converter
@@ -66,31 +65,37 @@ class _SpaceBackup:
     async def _attachments(
         self, record: PageRecord, previous: Optional[Dict[str, Any]]
     ) -> List[AttachmentRecord]:
-        cached = {
-            a.get("filename"): a
-            for a in (previous or {}).get("attachments") or []
-            if a.get("path")
+        previous_items = cast(
+            List[Dict[str, Any]], (previous or {}).get("attachments") or []
+        )
+        cached: Dict[str, Dict[str, Any]] = {
+            str(a.get("filename")): a
+            for a in previous_items
+            if a.get("path") and a.get("filename")
         }
         records: List[AttachmentRecord] = []
         for item in await confluence_backup.list_attachments(record.id):
-            filename = item.get("title") or ""
-            version = int((item.get("version") or {}).get("number", 1) or 1)
-            media_type = (item.get("extensions") or {}).get("mediaType", "") or ""
+            filename = str(item.get("title") or "")
+            version_info = cast(Dict[str, Any], item.get("version") or {})
+            version = int(version_info.get("number", 1) or 1)
+            extensions = cast(Dict[str, Any], item.get("extensions") or {})
+            media_type = str(extensions.get("mediaType", "") or "")
             known = cached.get(filename)
-            if known and int(known.get("version", 0)) == version:
+            if known is not None and int(known.get("version", 0)) == version:
                 asset = AttachmentRecord(
                     filename=filename,
-                    sha256=known.get("sha256", ""),
-                    media_type=known.get("media_type", media_type),
+                    sha256=str(known.get("sha256", "")),
+                    media_type=str(known.get("media_type", media_type) or media_type),
                     size_bytes=int(known.get("size_bytes", 0)),
                     version=version,
-                    path=known.get("path", ""),
+                    path=str(known.get("path", "")),
                 )
                 if asset.path:
                     self.assets[asset.path] = asset.sha256
                 records.append(asset)
                 continue
-            link = (item.get("_links") or {}).get("download") or ""
+            links = cast(Dict[str, Any], item.get("_links") or {})
+            link = str(links.get("download") or "")
             if not link:
                 continue
             data = await confluence_backup.download(link)
@@ -138,7 +143,7 @@ class _SpaceBackup:
             except Exception as exc:  # missing external image is reported, not fatal
                 logger.warning("External image %s not downloaded: %s", ref.value, exc)
                 continue
-            sha, rel = self._store(data, ref.value.split("?")[0])
+            _, rel = self._store(data, ref.value.split("?")[0])
             self._external[ref.value] = rel
 
     # ── one page ───────────────────────────────────────
@@ -186,9 +191,12 @@ class _SpaceBackup:
             ],
         }
 
-        changed = previous is None or (
-            previous.get("version") != record.version
+        changed = (
+            previous is None
+            or bool(previous.get("deleted"))
+            or previous.get("version") != record.version
             or previous.get("content_hash") != entry["content_hash"]
+            or previous.get("path") != path
         )
         if changed:
             layout.write_atomic(self.dir / path, markdown.encode("utf-8"))
