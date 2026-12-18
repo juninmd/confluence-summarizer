@@ -199,9 +199,12 @@ class _SpaceBackup:
             ],
         }
 
-        changed = previous is None or (
-            previous.get("version") != record.version
+        changed = (
+            previous is None
+            or bool(previous.get("deleted"))
+            or previous.get("version") != record.version
             or previous.get("content_hash") != entry["content_hash"]
+            or previous.get("path") != path
         )
         if changed:
             layout.write_atomic(self.dir / path, markdown.encode("utf-8"))

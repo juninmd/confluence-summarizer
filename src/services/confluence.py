@@ -26,6 +26,12 @@ def is_transient_error(exc: BaseException) -> bool:
     return isinstance(exc, httpx.RequestError)
 
 
+def _api_base_url() -> str:
+    """Origin/base for API calls; accept CONFLUENCE_URL with or without the /wiki suffix."""
+    base = settings.CONFLUENCE_URL.rstrip("/")
+    return base[: -len("/wiki")] if base.endswith("/wiki") else base
+
+
 def _get_auth() -> Optional[tuple[str, str]]:
     if not settings.CONFLUENCE_USERNAME or not settings.CONFLUENCE_API_TOKEN:
         logger.warning("Confluence credentials are not set. API calls will fail.")
@@ -38,7 +44,7 @@ async def init_client() -> None:
     if _client is None:
         auth = _get_auth()
         _client = httpx.AsyncClient(
-            base_url=settings.CONFLUENCE_URL,
+            base_url=_api_base_url(),
             auth=auth if auth else None,
             timeout=httpx.Timeout(30.0),
             headers={"Accept": "application/json"},
@@ -59,7 +65,7 @@ def _get_client() -> httpx.AsyncClient:
         )
         auth = _get_auth()
         return httpx.AsyncClient(
-            base_url=settings.CONFLUENCE_URL,
+            base_url=_api_base_url(),
             auth=auth if auth else None,
             timeout=httpx.Timeout(30.0),
             headers={"Accept": "application/json"},
@@ -110,7 +116,7 @@ def _to_page(item: Any, space_key: str) -> ConfluencePage:
         space_key=space_key,
         body=body,
         version=item.get("version", {}).get("number", 1),
-        url=f"{settings.CONFLUENCE_URL}{webui}" if webui else "",
+        url=f"{settings.CONFLUENCE_URL.rstrip('/')}{webui}" if webui else "",
     )
 
 
