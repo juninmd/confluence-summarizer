@@ -1,5 +1,6 @@
 """End-to-end backup against a simulated Confluence, with DB/embeddings mocked."""
 
+import asyncio
 import copy
 from unittest.mock import AsyncMock, patch
 
@@ -254,3 +255,42 @@ async def test_moved_page_writes_markdown_at_new_path(world):
     assert manifest["pages"]["2"]["path"] == "raiz-1/filho-novo-2/index.md"
     assert (space / "raiz-1/filho-novo-2/index.md").exists()
     save.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_backup_pages_run_concurrently_bounded_by_setting(world, monkeypatch):
+    _, _, _, _, _, _ = world
+    monkeypatch.setattr(settings, "BACKUP_CONCURRENCY", 2)
+    original = runner._SpaceBackup.backup_page
+    active = peak = seen = 0
+    started = asyncio.Event()
+
+    async def wrapped(self, record, raw, previous, index, attachments=None):
+        nonlocal active, peak, seen
+        active += 1
+        peak = max(peak, active)
+        seen += 1
+        if seen >= 2:
+            started.set()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        try:
+            return await original(
+                self, record, raw, previous, index, attachments=attachments
+            )
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(runner._SpaceBackup, "backup_page", wrapped)
+    manifest = await runner.backup_space("DOC")
+    assert manifest["backed_up_pages"] == 3 and manifest["errors"] == {}
+    assert peak == 2 and seen == 3
+
+
+@pytest.mark.asyncio
+async def test_cross_page_image_resolves_when_owner_comes_later(world):
+    state, space, _, _, _, _ = world
+    state["content"]["page"] = list(reversed(state["content"]["page"]))
+    manifest = await runner.backup_space("DOC")
+    assert manifest["pages"]["2"]["missing_images"] == []
+    child = (space / "raiz-1/filho-2/index.md").read_text()
+    assert "../../assets/" in child
